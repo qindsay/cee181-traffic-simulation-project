@@ -11,8 +11,8 @@ Then, in your project directory terminal, run
 python3 pygame_main.py
 ```
 
-Keys: `SPACE` pause, `M` ramp meter on/off, `B` lead-vehicle braking disturbance, `C` enable/disable cav,
-`UP/DOWN` speed, `R` reset, `P` export data + traffic-theory plots, click a car to inspect it. Note: pressing `C` also resets the entire simulation.
+Keys: `SPACE` pause, `M` ramp meter on/off, `B` lead-vehicle braking disturbance, `C` enable/disable cav, `K` enable/disable CACC,
+`UP/DOWN` speed, `R` reset, `P` export data + traffic-theory plots, click a car to inspect it. Note: pressing `C` or `K` also resets the entire simulation.
 
 ## Drivers and CAVs
 
@@ -25,6 +25,14 @@ Keys: `SPACE` pause, `M` ramp meter on/off, `B` lead-vehicle braking disturbance
   with string-stable gains, an RSS safety-distance check that overrides comfort,
   and comfort limits on acceleration (+1.5 / -3 m/s²) and jerk. All settings and
   equations are in the CAV block of `constants/vehicle_constants.py`.
+- **CACC** (Cooperative Adaptive Cruise Control, `K` in the window, `--cacc` on
+  the command line): when the vehicle directly ahead is also a CAV, it broadcasts
+  its acceleration over V2V. The follower then uses a 0.6 s time gap (instead of
+  1.0 s), adds a feedforward term `k_ff * a_lead` (k_ff = 0.6, which keeps the
+  shorter gap string-stable), matches the leader's hard braking immediately, and
+  uses an RSS safe gap that accounts for the broadcast braking. Behind a human
+  driver it falls back to the normal (ACC) controller. `summary.txt` reports
+  `cacc_share_of_cav_updates` (how often CAVs were actually connected).
 - CAV share: `C` in the window uses `CAV_PENETRATION` (20%); the command line uses
   `--cav` (default 0 = no CAVs).
 
@@ -35,10 +43,12 @@ Press `P` in the window (after at least 3 simulated minutes), or run without a w
 ```
 python3 -m analysis.traffic_analysis_main --minutes 20
 python3 -m analysis.traffic_analysis_main --minutes 20 --cav 0.25 --seed 7 --disturbance 400 800 --out output/cav0.25_seed7
+python3 -m analysis.traffic_analysis_main --minutes 20 --cav 0.5 --seed 42 --cacc --disturbance 400 800 --out output/cacc0.5_seed42
 python3 -m analysis.traffic_analysis_main --minutes 20 --meter --disturbance 400 800
 ```
 
-Options: `--cav` share of cars that are CAVs (0-1, default 0), `--seed` random
+Options: `--cav` share of cars that are CAVs (0-1, default 0), `--cacc` CAVs use
+CACC behind another CAV (needs `--cav` > 0), `--seed` random
 traffic (default 42), `--disturbance` times (s) when a lane-1 vehicle brakes hard,
 `--meter` ramp meter on, `--dt` time step (keep 0.1 for all comparison runs),
 `--out` output folder.

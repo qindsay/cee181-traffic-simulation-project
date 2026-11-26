@@ -94,44 +94,66 @@ class CAVVehicle(Vehicle):
     """
     acc_command_mps2: float = 0.0       # last command (held between updates)
     next_acc_update_s: float = 0.0      # sim time of the next controller update
+    cacc: bool = False                  # V2V on: CACC mode behind another CAV
+
+    def is_connected_to(self, lead_veh: Optional['Vehicle']) -> bool:
+        """True when CACC is on and the vehicle ahead is a CAV (it broadcasts)."""
+        return self.cacc and isinstance(lead_veh, CAVVehicle)
 
     def compute_acceleration(self, lead_veh: Optional['Vehicle'], max_gap_m: Optional[float] = None) -> float:
         acc = self._control(None, 0.0, 0.0)                  # free road: cruise
         if lead_veh is not None:
             gap = lead_veh.position_m - self.position_m - lead_veh.length_m
-            # radar measures the leader's speed and (from its change) its braking
+            # radar measures the leader's speed and (from its change) its braking;
+            # a connected leader broadcasts its acceleration (CACC)
             acc = min(acc, self._control(gap, lead_veh.speed_mps,
-                                         getattr(lead_veh, "acceleration_mps2", 0.0)))
+                                         getattr(lead_veh, "acceleration_mps2", 0.0),
+                                         connected=self.is_connected_to(lead_veh)))
         if max_gap_m is not None:                             # red meter / taper end = stopped "leader"
             acc = min(acc, self._control(max_gap_m, 0.0, 0.0))
         if self.forced_brake_timer_s > 0.0:                   # [B] disturbance applies to CAVs too
             acc = min(acc, vehicle_constants.FORCED_BRAKE_ACCELERATION_MPS2)
         return acc
 
-    def rss_safe_gap(self, lead_speed_mps: float) -> float:
+    def rss_safe_gap(self, lead_speed_mps: float, connected: bool = False) -> float:
         """Step 4: RSS minimum safe gap - no collision even if the vehicle ahead
-        brakes as hard as possible right now."""
+        brakes as hard as possible right now. With a connected (CACC) leader the
+        follower learns of the braking at once and matches it, so both brake at
+        CACC_RSS_BRAKE_MPS2."""
         v, rho = self.speed_mps, vehicle_constants.RSS_RESPONSE_TIME_S
         a_acc = vehicle_constants.RSS_ACCEL_DURING_RESPONSE_MPS2
+        if connected:
+            b_cav = b_lead = vehicle_constants.CACC_RSS_BRAKE_MPS2
+        else:
+            b_cav = vehicle_constants.RSS_CAV_BRAKE_MPS2
+            b_lead = vehicle_constants.RSS_LEAD_MAX_BRAKE_MPS2
         d = (v * rho + 0.5 * a_acc * rho ** 2
-             + (v + rho * a_acc) ** 2 / (2.0 * vehicle_constants.RSS_CAV_BRAKE_MPS2)
-             - lead_speed_mps ** 2 / (2.0 * vehicle_constants.RSS_LEAD_MAX_BRAKE_MPS2))
+             + (v + rho * a_acc) ** 2 / (2.0 * b_cav)
+             - lead_speed_mps ** 2 / (2.0 * b_lead))
         return max(d, 0.0) + self.s0_m
 
-    def _control(self, gap_m: Optional[float], lead_speed_mps: float, lead_accel_mps2: float) -> float:
+    def _control(self, gap_m: Optional[float], lead_speed_mps: float, lead_accel_mps2: float,
+                 connected: bool = False) -> float:
         v = self.speed_mps
         # Step 3: normal driving = the smaller of cruise and follow, within comfort limits
         acc = vehicle_constants.CAV_K_CRUISE * (self.v0_mps - v)
         if gap_m is not None and gap_m <= vehicle_constants.CAV_SENSOR_RANGE_M:
-            desired_gap = self.s0_m + vehicle_constants.CAV_TIME_GAP_S * v          # step 2
+            time_gap = vehicle_constants.CACC_TIME_GAP_S if connected else vehicle_constants.CAV_TIME_GAP_S
+            desired_gap = self.s0_m + time_gap * v                                   # step 2
             follow = (vehicle_constants.CAV_K_GAP * (gap_m - desired_gap)
                       + vehicle_constants.CAV_K_SPEED * (lead_speed_mps - v))
+            if connected:
+                follow += vehicle_constants.CACC_K_FF * lead_accel_mps2             # CACC feedforward
             acc = min(acc, follow)
         acc = float(np.clip(acc, -vehicle_constants.CAV_COMFORT_DECEL_MPS2,
                             vehicle_constants.CAV_COMFORT_ACCEL_MPS2))
+        if connected and gap_m is not None and lead_accel_mps2 < -vehicle_constants.CAV_COMFORT_DECEL_MPS2:
+            # connected leader brakes hard: match it right away (beyond comfort),
+            # which is what the connected RSS gap assumes
+            acc = min(acc, max(lead_accel_mps2, -vehicle_constants.CAV_MAX_BRAKE_MPS2))
 
         # Step 4: safety check (overrides comfort)
-        if gap_m is not None and gap_m < self.rss_safe_gap(lead_speed_mps):
+        if gap_m is not None and gap_m < self.rss_safe_gap(lead_speed_mps, connected):
             closing = v - lead_speed_mps
             if closing > 0.0:
                 # closing in: brake as hard as the leader brakes, plus enough to

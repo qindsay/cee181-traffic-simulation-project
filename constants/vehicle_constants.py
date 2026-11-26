@@ -52,6 +52,25 @@ RSS_ACCEL_DURING_RESPONSE_MPS2 = CAV_COMFORT_ACCEL_MPS2   # a_acc
 RSS_CAV_BRAKE_MPS2 = 6.0           # b_cav, braking the CAV can always apply
 RSS_LEAD_MAX_BRAKE_MPS2 = 9.0      # b_lead, worst-case braking of the vehicle ahead (sim maximum)
 
+# ---------------------------------------------------------------------------
+# CACC (Cooperative Adaptive Cruise Control). Turned on with --cacc / [K].
+# When the vehicle directly ahead is also a CAV, it broadcasts its acceleration
+# over V2V and the follower switches from ACC to CACC:
+#   target gap      s_des = s0 + h_cacc*v            (shorter time gap)
+#   follow command  k_gap*(gap - s_des) + k_speed*(v_lead - v) + k_ff*a_lead
+#   hard braking    if the leader brakes harder than COMFORT_DECEL, the follower
+#                   brakes at least as hard (it is told at once, no radar delay)
+#   safety check    RSS with the leader's braking known: response time = one
+#                   update, and the follower matches the leader's braking, so
+#                   b_cav = b_lead = CAV_MAX_BRAKE
+# Behind a human the CAV stays in ACC mode (the settings above).
+CACC_TIME_GAP_S = 0.6              # h_cacc (Milanes & Shladover 2014 field tests: 0.6 s)
+CACC_K_FF = 0.6                    # feedforward gain on the leader's broadcast acceleration
+# String stability with feedforward (linear model, same gains as ACC):
+#   2*(1 - k_ff) <= k_gap*h^2 + 2*k_speed*h  and  k_ff <= 1
+#   2*0.4 = 0.8  <=  0.25*0.36 + 2*1*0.6 = 1.29  (OK; without feedforward h=0.6 would fail: 1.29 < 2)
+CACC_RSS_BRAKE_MPS2 = CAV_MAX_BRAKE_MPS2   # b_cav = b_lead when the leader's braking is broadcast
+
 # Safety limits for lane changes and merges: nobody (the mover or the new
 # follower) may be forced to brake harder than this. Merges near the taper end
 # accept up to MERGE_SAFE_DECEL_END_MPS2 (urgency).

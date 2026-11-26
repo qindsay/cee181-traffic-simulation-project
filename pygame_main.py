@@ -71,11 +71,13 @@ class Simulation:
         self.font_small = pygame.font.SysFont("Segoe UI", render_constants.FONT_SMALL_SIZE)
 
         self.cav_enabled = False  # kept here so it survives reset()
+        self.cacc_enabled = False
         self.sim = HighwaySimulator(
             dt_s=simulation_constants.TIME_STEP_S,
             seed=simulation_constants.RANDOM_SEED,
         )
         self.sim.cav_enabled = self.cav_enabled
+        self.sim.cacc_enabled = self.cacc_enabled
 
         self.ROAD_PX_WIDTH = (
             render_constants.WINDOW_WIDTH - 2 * render_constants.MARGIN_X
@@ -436,6 +438,7 @@ class Simulation:
             f"[M] Ramp Meter: {'ON (450 vph)' if self.sim.ramp_meter_enabled else 'OFF'}  |  "
             "[B] Braking Disturbance  |  "
             f"[C] CAV: {'ON' if self.sim.cav_enabled else 'OFF'} |  "
+            f"[K] CACC: {'ON' if self.sim.cacc_enabled else 'OFF'} |  "
             f"[UP/DOWN] Speed: {self.sim_speed_mult}x  |  "
             "[R] Reset  |  [P] Export Plots  |  [Click Car] Inspect"
         )
@@ -644,6 +647,7 @@ class Simulation:
             seed=simulation_constants.RANDOM_SEED,
         )
         self.sim.cav_enabled = self.cav_enabled
+        self.sim.cacc_enabled = self.cacc_enabled
         self.hist_l0_speed.clear()
         self.hist_l1_speed.clear()
         self.hist_queue.clear()
@@ -674,6 +678,9 @@ class Simulation:
         elif key == pygame.K_c:
             self.cav_enabled = not self.cav_enabled
             self.reset()  # reset() copies self.cav_enabled onto the new simulator
+        elif key == pygame.K_k:
+            self.cacc_enabled = not self.cacc_enabled
+            self.reset()  # like [C]: restart so every CAV uses the same mode
         elif key == pygame.K_r:
             self.reset()
 

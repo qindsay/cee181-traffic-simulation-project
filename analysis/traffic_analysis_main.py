@@ -86,6 +86,11 @@ def export(sim, rec: analyze_traffic.TrafficRecorder, out_dir: Optional[str] = N
     lines = [f"Traffic analysis summary - simulated time {sim.time_s:.0f} s "
              f"(first {analysis_constants.WARMUP_S:.0f} s excluded), dt {sim.dt_s} s", ""]
     lines += [f"{k}: {v}" for k, v in summary.items()]
+    lines += [f"cacc_enabled: {getattr(sim, 'cacc_enabled', False)}",
+              f"cav_controller_updates: {getattr(sim, 'cav_updates', 0)}",
+              f"cacc_share_of_cav_updates: "
+              f"{getattr(sim, 'cacc_updates', 0) / max(getattr(sim, 'cav_updates', 0), 1):.3f}",
+              f"human_reflex_vehicle_steps: {getattr(sim, 'reflex_steps', 0)}"]
     (out / "summary.txt").write_text("\n".join(lines) + "\n")
     return out
 
@@ -100,6 +105,8 @@ def main():
     ap.add_argument("--meter", action="store_true", help="turn the ramp meter on")
     ap.add_argument("--cav", type=float, default=0.0,
                     help="share of arriving passenger cars that are automated (0-1); default 0 = no CAVs")
+    ap.add_argument("--cacc", action="store_true",
+                    help="CAVs use CACC (V2V, 0.6 s gap) behind another CAV; needs --cav > 0")
     ap.add_argument("--disturbance", type=float, nargs="*", default=[],
                     help="times (s) when a lane-1 vehicle brakes hard, like pressing [B]")
     ap.add_argument("--out", default=None)
@@ -108,6 +115,7 @@ def main():
     sim = HighwaySimulator(dt_s=args.dt, seed=args.seed, cav_penetration=args.cav)
     sim.ramp_meter_enabled = args.meter
     sim.cav_enabled = args.cav > 0
+    sim.cacc_enabled = args.cacc
     rec = analyze_traffic.TrafficRecorder()
     pending_disturbances = sorted(args.disturbance)
     n_steps = int(round(args.minutes * 60 / args.dt))

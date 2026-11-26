@@ -91,6 +91,11 @@ class HighwaySimulator:
         self.meter_is_green = True
         
         self.cav_enabled = False
+        # CACC: CAVs talk to a CAV directly ahead (V2V) and follow it closer
+        self.cacc_enabled = False
+        # CAV controller updates in total / in CACC mode (connected leader)
+        self.cav_updates = 0
+        self.cacc_updates = 0
         # vehicle-steps in which a human used the emergency reflex (should be rare)
         self.reflex_steps = 0
 
@@ -143,10 +148,12 @@ class HighwaySimulator:
                     else simulation_constants.MAINLINE_INITIAL_SPEED_MPS
                 )
                 is_cav = bool(self.cav_rngs[lane_id].random() < self.cav_penetration)
-                self.entry_queues[lane_id].append(
-                    self.factory.create_vehicle(lane_id, spawn_pos, init_speed,
-                                                rng=self.vehicle_rngs[lane_id], is_cav=self.cav_enabled and is_cav)
-                )
+                new_veh = self.factory.create_vehicle(lane_id, spawn_pos, init_speed,
+                                                      rng=self.vehicle_rngs[lane_id],
+                                                      is_cav=self.cav_enabled and is_cav)
+                if isinstance(new_veh, CAVVehicle):
+                    new_veh.cacc = self.cacc_enabled
+                self.entry_queues[lane_id].append(new_veh)
                 self.next_arrival_s[lane_id] += self._next_headway_s(lane_id)
 
             if self.entry_queues[lane_id]:
@@ -404,13 +411,23 @@ class HighwaySimulator:
                     # command in between. Comfort jerk limit in normal driving;
                     # safety braking (beyond the comfort deceleration) is never limited.
                     if self.time_s >= veh.next_acc_update_s - 1e-9:
+                        self.cav_updates += 1
+                        if veh.is_connected_to(leader):
+                            self.cacc_updates += 1
                         command = veh.acceleration_mps2
                         if command >= -vehicle_constants.CAV_COMFORT_DECEL_MPS2 - 1e-9:
                             dt_u = vehicle_constants.CAV_UPDATE_INTERVAL_S
+                            # coming out of safety braking (beyond the comfort
+                            # deceleration), the comfort ramp starts at the comfort limit
+                            prev_comfort = max(veh.acc_command_mps2, -vehicle_constants.CAV_COMFORT_DECEL_MPS2)
+                            upper = prev_comfort + vehicle_constants.CAV_COMFORT_JERK_MPS3 * dt_u
+                            if veh.is_connected_to(leader):
+                                # CACC: may ease off the brake as fast as the connected leader does
+                                upper = max(upper, leader.acceleration_mps2)
                             command = float(np.clip(
                                 command,
                                 veh.acc_command_mps2 - vehicle_constants.CAV_BRAKE_JERK_MPS3 * dt_u,
-                                veh.acc_command_mps2 + vehicle_constants.CAV_COMFORT_JERK_MPS3 * dt_u))
+                                upper))
                         veh.acc_command_mps2 = command
                         veh.next_acc_update_s = self.time_s + vehicle_constants.CAV_UPDATE_INTERVAL_S
                     veh.acceleration_mps2 = veh.acc_command_mps2
