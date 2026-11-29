@@ -416,9 +416,21 @@ class Simulation:
             )
 
     def render_vehicles(self) -> None:
+        # CACC links: a cyan line from each connected CAV to the CAV it receives
+        # V2V messages from, so platoons are visible
+        for vehs in self.sim.lanes.values():
+            for i, vehicle in enumerate(vehs):
+                if i > 0 and isinstance(vehicle, CAVVehicle) and vehicle.is_connected_to(vehs[i - 1]):
+                    pygame.draw.line(self.screen, (0, 220, 255),
+                                     self._vehicle_center(vehicle), self._vehicle_center(vehs[i - 1]), 2)
         for vehs in self.sim.lanes.values():
             for vehicle in vehs:
                 self.render_vehicle(vehicle)
+
+    def _vehicle_center(self, vehicle: Vehicle):
+        x, y = self.vehicle_screen_position(vehicle)
+        width = max(10, int(vehicle.length_m * self.SCALE_X))
+        return int(x - width / 2), int(y)
 
     def render_header(self) -> None:
         """Draw the title, controls, and current simulation statistics."""
@@ -612,9 +624,11 @@ class Simulation:
 
         # (type, label, width px) - heights match render_vehicle; CAVs are circles
         items = (("car", "Car", 10), ("truck", "Truck", 16), ("semi", "Semi-truck", 27),
-                 ("bus", "Bus", 17), ("cav", "CAV", 14))
+                 ("bus", "Bus", 17), ("cav", "CAV", 14), ("link", "CACC link", 22))
         for veh_type, label, w in items:
-            if veh_type == "cav":
+            if veh_type == "link":
+                pygame.draw.line(self.screen, (0, 220, 255), (x, y), (x + w, y), 2)
+            elif veh_type == "cav":
                 radius = 7
                 pygame.draw.circle(self.screen, fill, (x + radius, y), radius)
                 pygame.draw.circle(self.screen, outline, (x + radius, y), radius, 1)
