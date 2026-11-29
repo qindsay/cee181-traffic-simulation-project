@@ -31,8 +31,14 @@ Keys: `SPACE` pause, `M` ramp meter on/off, `B` lead-vehicle braking disturbance
   1.0 s), adds a feedforward term `k_ff * a_lead` (k_ff = 0.6, which keeps the
   shorter gap string-stable), matches the leader's hard braking immediately, and
   uses an RSS safe gap that accounts for the broadcast braking. Behind a human
-  driver it falls back to the normal (ACC) controller. `summary.txt` reports
-  `cacc_share_of_cav_updates` (how often CAVs were actually connected).
+  driver it falls back to the normal (ACC) controller. In the window, a cyan line
+  links each connected CAV to the CAV it receives messages from.
+- **V2V communication** is not perfect: a message describes the leader as it was
+  `V2V_LATENCY_S` ago (0.1 s), each message can be lost (`V2V_PACKET_LOSS`, 0 by
+  default), and if no message arrives for `V2V_TIMEOUT_S` (0.5 s) the follower
+  drops back to ACC. The time gap moves gradually between 1.0 s and 0.6 s
+  (0.1 s per second), so a lost link or a new leader never causes a sudden brake.
+  `trajectories.csv` has a `connected` column (1 = driving in CACC mode).
 - CAV share: `C` in the window uses `CAV_PENETRATION` (20%); the command line uses
   `--cav` (default 0 = no CAVs).
 
@@ -51,7 +57,9 @@ Options: `--cav` share of cars that are CAVs (0-1, default 0), `--cacc` CAVs use
 CACC behind another CAV (needs `--cav` > 0), `--seed` random
 traffic (default 42), `--disturbance` times (s) when a lane-1 vehicle brakes hard,
 `--meter` ramp meter on, `--dt` time step (keep 0.1 for all comparison runs),
-`--out` output folder.
+`--out` output folder, `--v2v-latency` / `--v2v-loss` V2V delay (s) and packet
+loss (0-1), `--demand-scale` multiplies every arrival rate, `--disturbance-decel`
+braking of the disturbance vehicle (m/s², default 4.5), `--no-plots` CSV data only.
 
 Everything goes to `output/run_<date_time>/`:
 
@@ -109,3 +117,54 @@ highest-flow Edie cells (`top_flow_capacity` in `analysis/analyze_traffic.py`).
 A smooth trend line along the top of the cells (`fit_smooth_curve`: 90th-percentile
 flow in 5 veh/mi density bins, smoothed) shows the shape of the diagram. A 10 s detector interval
 counts as congested when its mean speed is below 15 m/s for at least 3 intervals in a row.
+
+## Final report: No CAV vs CAV vs CAV + CACC
+
+1. Run the batch (415 headless runs, about 45 min on 2 cores; restartable, finished runs are skipped):
+
+   ```
+   python3 -m experiments.run_final            # add --jobs 4 to use more cores, --only main to run one experiment
+   ```
+
+   | Experiment | Cases | Seeds | What changes |
+   |---|---|---|---|
+   | `main` | No CAV, CAV 25/50%, CACC 25/50% | 1-20 | base demand (3,350 veh/h), braking events at 400 s and 800 s |
+   | `demand` | same 5 | 1-10 (1-5 at x0.9) | demand x 0.9, 1.1, 1.2 |
+   | `strong` | same 5 | 1-10 | disturbance braking 8 m/s² instead of 4.5 |
+   | `v2v` | CACC 50% | 1-10 | V2V latency 0.1/0.3/0.5 s x packet loss 0/20/50% |
+   | `dt` | same 5 | 1-5 | time step 0.05 s and 0.2 s |
+
+2. Build the figures and tables:
+
+   ```
+   python3 -m analysis.final_figures            # reads output/final, writes output/final_report
+   ```
+
+   `metrics_all.csv` has one row per run; `table_*.csv` give the mean and 95%
+   confidence interval per case; `table_paired.csv` compares cases seed by seed
+   (same human drivers); `fig01`-`fig10` are the report figures (see the
+   docstring of `analysis/final_figures.py`). Delay is measured against each
+   vehicle's own desired speed (time lost on the 1 km road) plus the time spent
+   waiting in an entry queue (`entry_log.csv`; vehicles are never dropped, and
+   those still waiting at the end are counted as unmet demand).
+
+## Inputs and outputs
+
+- Inputs: everything is set in `constants/` (road, demand, vehicle and driver
+  distributions, CAV/CACC/V2V settings) and by the command-line options above.
+  No external data files are needed.
+- Outputs per run: `trajectories.csv` (every vehicle every 1 s, with `connected`),
+  `detector_observations.csv`, `detector_crossings.csv`, `edie_cells.csv`,
+  `vehicles.csv`, `entry_log.csv`, `summary.txt` (+ PNG plots unless `--no-plots`).
+
+## Known limitations
+
+- The CAV radar is ideal: it measures the leader's speed and acceleration exactly
+  (no noise or sensor delay); only V2V messages are delayed or lost.
+- CACC is only used when the vehicle directly ahead is a CAV; CAVs do not change
+  lanes to join platoons, and there is no coordinated merging.
+- Human drivers do not make courtesy lane changes for ramp vehicles, so ramp
+  vehicles sometimes stop at the end of the merge zone and cut in at small gaps.
+- Parameters come from the literature and lectures, not calibration to field data;
+  one 1 km site and 20-minute runs. Simulated gaps and braking are surrogate
+  measures and do not establish real-world crash reduction.
