@@ -57,7 +57,8 @@ def _rounded_values(row: dict, digits: int) -> list:
     return [round(v, digits) if isinstance(v, float) else v for v in row.values()]
 
 
-def export(sim, rec: analyze_traffic.TrafficRecorder, out_dir: Optional[str] = None) -> Path:
+def export(sim, rec: analyze_traffic.TrafficRecorder, out_dir: Optional[str] = None,
+           make_plots: bool = True) -> Path:
     """Write all CSVs, plots and summary.txt; returns the output folder."""
     import matplotlib
     matplotlib.use("Agg")  # draw to files only (safe next to the Pygame window)
@@ -67,7 +68,7 @@ def export(sim, rec: analyze_traffic.TrafficRecorder, out_dir: Optional[str] = N
     _write_csv(out / "trajectories.csv", list(analyze_traffic.TrajectorySample._fields),
                [(s.time_s, s.vehicle_id, s.lane_id, round(s.position_m, 3), round(s.speed_mps, 3),
                  round(s.acceleration_mps2, 3),
-                 "" if math.isnan(s.gap_to_leader_m) else round(s.gap_to_leader_m, 3), s.veh_type)
+                 "" if math.isnan(s.gap_to_leader_m) else round(s.gap_to_leader_m, 3), s.veh_type, s.connected)
                 for s in rec.traj])
     _write_csv(out / "detector_crossings.csv", list(analyze_traffic.Crossing._fields),
                [(c.station, c.lane_id, round(c.time_s, 3), c.vehicle_id, round(c.speed_mps, 3))
@@ -78,11 +79,17 @@ def export(sim, rec: analyze_traffic.TrafficRecorder, out_dir: Optional[str] = N
     vehicles = list(rec.vehicles.values())
     if vehicles:
         _write_csv(out / "vehicles.csv", list(vehicles[0].keys()), [_rounded_values(r, 4) for r in vehicles])
+    waiting = [{"vehicle_id": v.vehicle_id, "lane_id": lane,
+                "arrival_s": round(getattr(v, "arrival_time_s", sim.time_s), 3), "entered_s": ""}
+               for lane, q in sim.entry_queues.items() for v in q]
+    entries = getattr(sim, "entry_log", []) + waiting
+    if entries:   # vehicles still waiting at the end have an empty entered_s (unmet demand)
+        _write_csv(out / "entry_log.csv", list(entries[0].keys()), [list(r.values()) for r in entries])
     obs = sim.observation_log
     if obs:
         _write_csv(out / "detector_observations.csv", list(obs[0].keys()), [list(r.values()) for r in obs])
 
-    summary = plot.make_plots(sim, rec, cells, out)
+    summary = plot.make_plots(sim, rec, cells, out) if make_plots else {}
     lines = [f"Traffic analysis summary - simulated time {sim.time_s:.0f} s "
              f"(first {analysis_constants.WARMUP_S:.0f} s excluded), dt {sim.dt_s} s", ""]
     lines += [f"{k}: {v}" for k, v in summary.items()]
@@ -90,7 +97,11 @@ def export(sim, rec: analyze_traffic.TrafficRecorder, out_dir: Optional[str] = N
               f"cav_controller_updates: {getattr(sim, 'cav_updates', 0)}",
               f"cacc_share_of_cav_updates: "
               f"{getattr(sim, 'cacc_updates', 0) / max(getattr(sim, 'cav_updates', 0), 1):.3f}",
-              f"human_reflex_vehicle_steps: {getattr(sim, 'reflex_steps', 0)}"]
+              f"human_reflex_vehicle_steps: {getattr(sim, 'reflex_steps', 0)}",
+              f"v2v_latency_s: {getattr(sim, 'v2v_latency_s', 0)}",
+              f"v2v_packet_loss: {getattr(sim, 'v2v_packet_loss', 0)}",
+              f"v2v_messages_sent: {getattr(sim, 'v2v_messages_sent', 0)}",
+              f"v2v_messages_lost: {getattr(sim, 'v2v_messages_lost', 0)}"]
     (out / "summary.txt").write_text("\n".join(lines) + "\n")
     return out
 
@@ -107,6 +118,15 @@ def main():
                     help="share of arriving passenger cars that are automated (0-1); default 0 = no CAVs")
     ap.add_argument("--cacc", action="store_true",
                     help="CAVs use CACC (V2V, 0.6 s gap) behind another CAV; needs --cav > 0")
+    ap.add_argument("--v2v-latency", type=float, default=None,
+                    help="V2V message delay in s (default V2V_LATENCY_S = 0.1)")
+    ap.add_argument("--v2v-loss", type=float, default=None,
+                    help="chance a V2V message is lost, 0-1 (default V2V_PACKET_LOSS = 0)")
+    ap.add_argument("--demand-scale", type=float, default=1.0,
+                    help="multiply every arrival rate (mainline and ramp) by this")
+    ap.add_argument("--disturbance-decel", type=float, default=None,
+                    help="braking of the disturbance vehicle in m/s^2 (default 4.5)")
+    ap.add_argument("--no-plots", action="store_true", help="write the CSV data only (faster for batches)")
     ap.add_argument("--disturbance", type=float, nargs="*", default=[],
                     help="times (s) when a lane-1 vehicle brakes hard, like pressing [B]")
     ap.add_argument("--out", default=None)
@@ -116,6 +136,14 @@ def main():
     sim.ramp_meter_enabled = args.meter
     sim.cav_enabled = args.cav > 0
     sim.cacc_enabled = args.cacc
+    if args.v2v_latency is not None:
+        sim.v2v_latency_s = args.v2v_latency
+    if args.v2v_loss is not None:
+        sim.v2v_packet_loss = args.v2v_loss
+    sim.demand_vph = {lane: q * args.demand_scale for lane, q in sim.demand_vph.items()}
+    if args.disturbance_decel is not None:
+        from constants import vehicle_constants
+        vehicle_constants.FORCED_BRAKE_ACCELERATION_MPS2 = -abs(args.disturbance_decel)
     rec = analyze_traffic.TrafficRecorder()
     pending_disturbances = sorted(args.disturbance)
     n_steps = int(round(args.minutes * 60 / args.dt))
@@ -125,7 +153,7 @@ def main():
             analyze_traffic.trigger_disturbance(sim, rec)
         sim.step()
         rec.record(sim)
-    out = export(sim, rec, args.out)
+    out = export(sim, rec, args.out, make_plots=not args.no_plots)
     print(f"Exported data and plots to {out}/")
     print((out / "summary.txt").read_text())
 
