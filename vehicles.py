@@ -32,6 +32,8 @@ class Vehicle:
     # (position, speed) after each step, newest last; lets followers see this
     # vehicle "as it was" one reaction time ago
     history: deque = field(default_factory=lambda: deque(maxlen=80), repr=False, compare=False)
+    # applied acceleration after each step, newest last (what a V2V message reports)
+    acc_history: deque = field(default_factory=lambda: deque(maxlen=80), repr=False, compare=False)
 
     def compute_acceleration(self, lead_veh: Optional['Vehicle'], max_gap_m: Optional[float] = None) -> float:
         """Calculates longitudinal acceleration using the Intelligent Driver Model (IDM).
@@ -95,10 +97,19 @@ class CAVVehicle(Vehicle):
     acc_command_mps2: float = 0.0       # last command (held between updates)
     next_acc_update_s: float = 0.0      # sim time of the next controller update
     cacc: bool = False                  # V2V on: CACC mode behind another CAV
+    # V2V state, updated by the simulator at every controller update
+    connected: bool = False             # receiving messages from the CAV directly ahead
+    v2v_lead_id: int = -1               # whose message we last received
+    v2v_msg_time_s: float = -1e9        # when we last received one
+    v2v_lead_acc: float = 0.0           # the leader's acceleration in that message
+    v2v_latency_s: float = vehicle_constants.V2V_LATENCY_S   # age of V2V messages (set by the simulator)
+    time_gap_s: float = vehicle_constants.CAV_TIME_GAP_S   # current target time gap (moves 1.0 <-> 0.6 s)
 
     def is_connected_to(self, lead_veh: Optional['Vehicle']) -> bool:
-        """True when CACC is on and the vehicle ahead is a CAV (it broadcasts)."""
-        return self.cacc and isinstance(lead_veh, CAVVehicle)
+        """True when CACC is on, the vehicle ahead is a CAV, and its V2V messages
+        are arriving (the last one is younger than V2V_TIMEOUT_S)."""
+        return (self.cacc and self.connected and isinstance(lead_veh, CAVVehicle)
+                and lead_veh.vehicle_id == self.v2v_lead_id)
 
     def compute_acceleration(self, lead_veh: Optional['Vehicle'], max_gap_m: Optional[float] = None) -> float:
         acc = self._control(None, 0.0, 0.0)                  # free road: cruise
@@ -106,9 +117,11 @@ class CAVVehicle(Vehicle):
             gap = lead_veh.position_m - self.position_m - lead_veh.length_m
             # radar measures the leader's speed and (from its change) its braking;
             # a connected leader broadcasts its acceleration (CACC)
-            acc = min(acc, self._control(gap, lead_veh.speed_mps,
-                                         getattr(lead_veh, "acceleration_mps2", 0.0),
-                                         connected=self.is_connected_to(lead_veh)))
+            connected = self.is_connected_to(lead_veh)
+            # connected: the leader's acceleration comes from its last V2V message
+            # (it is V2V_LATENCY_S old); otherwise the radar estimate
+            lead_acc = self.v2v_lead_acc if connected else getattr(lead_veh, "acceleration_mps2", 0.0)
+            acc = min(acc, self._control(gap, lead_veh.speed_mps, lead_acc, connected=connected))
         if max_gap_m is not None:                             # red meter / taper end = stopped "leader"
             acc = min(acc, self._control(max_gap_m, 0.0, 0.0))
         if self.forced_brake_timer_s > 0.0:                   # [B] disturbance applies to CAVs too
@@ -123,6 +136,7 @@ class CAVVehicle(Vehicle):
         v, rho = self.speed_mps, vehicle_constants.RSS_RESPONSE_TIME_S
         a_acc = vehicle_constants.RSS_ACCEL_DURING_RESPONSE_MPS2
         if connected:
+            rho += self.v2v_latency_s                   # the message is this old
             b_cav = b_lead = vehicle_constants.CACC_RSS_BRAKE_MPS2
         else:
             b_cav = vehicle_constants.RSS_CAV_BRAKE_MPS2
@@ -138,8 +152,8 @@ class CAVVehicle(Vehicle):
         # Step 3: normal driving = the smaller of cruise and follow, within comfort limits
         acc = vehicle_constants.CAV_K_CRUISE * (self.v0_mps - v)
         if gap_m is not None and gap_m <= vehicle_constants.CAV_SENSOR_RANGE_M:
-            time_gap = vehicle_constants.CACC_TIME_GAP_S if connected else vehicle_constants.CAV_TIME_GAP_S
-            desired_gap = self.s0_m + time_gap * v                                   # step 2
+            # the target time gap moves gradually between 1.0 s (ACC) and 0.6 s (CACC)
+            desired_gap = self.s0_m + self.time_gap_s * v                            # step 2
             follow = (vehicle_constants.CAV_K_GAP * (gap_m - desired_gap)
                       + vehicle_constants.CAV_K_SPEED * (lead_speed_mps - v))
             if connected:
