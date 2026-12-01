@@ -71,11 +71,13 @@ class Simulation:
         self.font_small = pygame.font.SysFont("Segoe UI", render_constants.FONT_SMALL_SIZE)
 
         self.cav_enabled = False  # kept here so it survives reset()
+        self.cacc_enabled = False
         self.sim = HighwaySimulator(
             dt_s=simulation_constants.TIME_STEP_S,
             seed=simulation_constants.RANDOM_SEED,
         )
         self.sim.cav_enabled = self.cav_enabled
+        self.sim.cacc_enabled = self.cacc_enabled
 
         self.ROAD_PX_WIDTH = (
             render_constants.WINDOW_WIDTH - 2 * render_constants.MARGIN_X
@@ -414,9 +416,21 @@ class Simulation:
             )
 
     def render_vehicles(self) -> None:
+        # CACC links: a cyan line from each connected CAV to the CAV it receives
+        # V2V messages from, so platoons are visible
+        for vehs in self.sim.lanes.values():
+            for i, vehicle in enumerate(vehs):
+                if i > 0 and isinstance(vehicle, CAVVehicle) and vehicle.is_connected_to(vehs[i - 1]):
+                    pygame.draw.line(self.screen, (0, 220, 255),
+                                     self._vehicle_center(vehicle), self._vehicle_center(vehs[i - 1]), 2)
         for vehs in self.sim.lanes.values():
             for vehicle in vehs:
                 self.render_vehicle(vehicle)
+
+    def _vehicle_center(self, vehicle: Vehicle):
+        x, y = self.vehicle_screen_position(vehicle)
+        width = max(10, int(vehicle.length_m * self.SCALE_X))
+        return int(x - width / 2), int(y)
 
     def render_header(self) -> None:
         """Draw the title, controls, and current simulation statistics."""
@@ -436,6 +450,7 @@ class Simulation:
             f"[M] Ramp Meter: {'ON (450 vph)' if self.sim.ramp_meter_enabled else 'OFF'}  |  "
             "[B] Braking Disturbance  |  "
             f"[C] CAV: {'ON' if self.sim.cav_enabled else 'OFF'} |  "
+            f"[K] CACC: {'ON' if self.sim.cacc_enabled else 'OFF'} |  "
             f"[UP/DOWN] Speed: {self.sim_speed_mult}x  |  "
             "[R] Reset  |  [P] Export Plots  |  [Click Car] Inspect"
         )
@@ -609,9 +624,11 @@ class Simulation:
 
         # (type, label, width px) - heights match render_vehicle; CAVs are circles
         items = (("car", "Car", 10), ("truck", "Truck", 16), ("semi", "Semi-truck", 27),
-                 ("bus", "Bus", 17), ("cav", "CAV", 14))
+                 ("bus", "Bus", 17), ("cav", "CAV", 14), ("link", "CACC link", 22))
         for veh_type, label, w in items:
-            if veh_type == "cav":
+            if veh_type == "link":
+                pygame.draw.line(self.screen, (0, 220, 255), (x, y), (x + w, y), 2)
+            elif veh_type == "cav":
                 radius = 7
                 pygame.draw.circle(self.screen, fill, (x + radius, y), radius)
                 pygame.draw.circle(self.screen, outline, (x + radius, y), radius, 1)
@@ -644,6 +661,7 @@ class Simulation:
             seed=simulation_constants.RANDOM_SEED,
         )
         self.sim.cav_enabled = self.cav_enabled
+        self.sim.cacc_enabled = self.cacc_enabled
         self.hist_l0_speed.clear()
         self.hist_l1_speed.clear()
         self.hist_queue.clear()
@@ -674,6 +692,9 @@ class Simulation:
         elif key == pygame.K_c:
             self.cav_enabled = not self.cav_enabled
             self.reset()  # reset() copies self.cav_enabled onto the new simulator
+        elif key == pygame.K_k:
+            self.cacc_enabled = not self.cacc_enabled
+            self.reset()  # like [C]: restart so every CAV uses the same mode
         elif key == pygame.K_r:
             self.reset()
 

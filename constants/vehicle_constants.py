@@ -52,6 +52,37 @@ RSS_ACCEL_DURING_RESPONSE_MPS2 = CAV_COMFORT_ACCEL_MPS2   # a_acc
 RSS_CAV_BRAKE_MPS2 = 6.0           # b_cav, braking the CAV can always apply
 RSS_LEAD_MAX_BRAKE_MPS2 = 9.0      # b_lead, worst-case braking of the vehicle ahead (sim maximum)
 
+# ---------------------------------------------------------------------------
+# CACC (Cooperative Adaptive Cruise Control). Turned on with --cacc / [K].
+# When the vehicle directly ahead is also a CAV, it broadcasts its acceleration
+# over V2V and the follower switches from ACC to CACC:
+#   target gap      s_des = s0 + h_cacc*v            (shorter time gap)
+#   follow command  k_gap*(gap - s_des) + k_speed*(v_lead - v) + k_ff*a_lead
+#   hard braking    if the leader brakes harder than COMFORT_DECEL, the follower
+#                   brakes at least as hard (it is told at once, no radar delay)
+#   safety check    RSS with the leader's braking known: response time = one
+#                   update, and the follower matches the leader's braking, so
+#                   b_cav = b_lead = CAV_MAX_BRAKE
+# Behind a human the CAV stays in ACC mode (the settings above).
+CACC_TIME_GAP_S = 0.6              # h_cacc (Milanes & Shladover 2014 field tests: 0.6 s)
+CACC_K_FF = 0.6                    # feedforward gain on the leader's broadcast acceleration
+# String stability with feedforward (linear model, same gains as ACC):
+#   2*(1 - k_ff) <= k_gap*h^2 + 2*k_speed*h  and  k_ff <= 1
+#   2*0.4 = 0.8  <=  0.25*0.36 + 2*1*0.6 = 1.29  (OK; without feedforward h=0.6 would fail: 1.29 < 2)
+CACC_RSS_BRAKE_MPS2 = CAV_MAX_BRAKE_MPS2   # b_cav = b_lead when the leader's braking is broadcast
+# Moving between the ACC gap (1.0 s) and the CACC gap (0.6 s) happens gradually,
+# so a lost link or a new leader does not cause a sudden hard brake:
+CACC_GAP_CHANGE_RATE = 0.1         # s of time gap per s (0.4 s change takes 4 s)
+
+# V2V communication (DSRC). The leader broadcasts its acceleration every update.
+#   latency   : a message describes the leader as it was this long ago
+#   packet loss: chance that one message is lost
+#   timeout   : no message from the current leader for this long -> the follower
+#               is no longer connected and goes back to ACC (gap opens to 1.0 s)
+V2V_LATENCY_S = 0.1                # typical DSRC latency (~100 ms)
+V2V_PACKET_LOSS = 0.0              # baseline: no loss; tested at 0.2-0.5
+V2V_TIMEOUT_S = 0.5
+
 # Safety limits for lane changes and merges: nobody (the mover or the new
 # follower) may be forced to brake harder than this. Merges near the taper end
 # accept up to MERGE_SAFE_DECEL_END_MPS2 (urgency).

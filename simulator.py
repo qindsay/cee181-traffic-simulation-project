@@ -65,6 +65,8 @@ class HighwaySimulator:
         self.arrival_rngs = {lane: np.random.default_rng(s) for lane, s in zip((0, 1, 2), arrival_ss.spawn(3))}
         self.vehicle_rngs = {lane: np.random.default_rng(s) for lane, s in zip((0, 1, 2), vehicle_ss.spawn(3))}
         self.cav_rngs = {lane: np.random.default_rng(s) for lane, s in zip((0, 1, 2), cav_ss.spawn(3))}
+        # V2V packet loss has its own stream, so turning it on changes nothing else
+        self.v2v_rng = np.random.default_rng(np.random.SeedSequence([seed, 2026]))
         self.cav_penetration = cav_penetration
         self.factory = DriverVehicleFactory(seed=seed)
 
@@ -91,6 +93,18 @@ class HighwaySimulator:
         self.meter_is_green = True
         
         self.cav_enabled = False
+        # CACC: CAVs talk to a CAV directly ahead (V2V) and follow it closer
+        self.cacc_enabled = False
+        # CAV controller updates in total / in CACC mode (connected leader)
+        self.cav_updates = 0
+        self.cacc_updates = 0
+        # V2V settings (can be changed per run, e.g. --v2v-latency / --v2v-loss)
+        self.v2v_latency_s = vehicle_constants.V2V_LATENCY_S
+        self.v2v_packet_loss = vehicle_constants.V2V_PACKET_LOSS
+        self.v2v_messages_sent = 0
+        self.v2v_messages_lost = 0
+        # arrival and entry time of every vehicle (entry queues = unmet demand)
+        self.entry_log = []
         # vehicle-steps in which a human used the emergency reflex (should be rare)
         self.reflex_steps = 0
 
@@ -143,16 +157,20 @@ class HighwaySimulator:
                     else simulation_constants.MAINLINE_INITIAL_SPEED_MPS
                 )
                 is_cav = bool(self.cav_rngs[lane_id].random() < self.cav_penetration)
-                self.entry_queues[lane_id].append(
-                    self.factory.create_vehicle(lane_id, spawn_pos, init_speed,
-                                                rng=self.vehicle_rngs[lane_id], is_cav=self.cav_enabled and is_cav)
-                )
+                new_veh = self.factory.create_vehicle(lane_id, spawn_pos, init_speed,
+                                                      rng=self.vehicle_rngs[lane_id],
+                                                      is_cav=self.cav_enabled and is_cav)
+                if isinstance(new_veh, CAVVehicle):
+                    new_veh.cacc = self.cacc_enabled
+                new_veh.arrival_time_s = self.next_arrival_s[lane_id]   # for the entry-wait log
+                self.entry_queues[lane_id].append(new_veh)
                 self.next_arrival_s[lane_id] += self._next_headway_s(lane_id)
 
             if self.entry_queues[lane_id]:
                 cand_veh = self.entry_queues[lane_id][0]
                 lane_vehs = self.lanes[lane_id]
                 if not lane_vehs:
+                    self._log_entry(lane_id, cand_veh)
                     self.lanes[lane_id].append(self.entry_queues[lane_id].pop(0))
                 else:
                     last_veh = lane_vehs[-1]
@@ -160,7 +178,15 @@ class HighwaySimulator:
                     min_entry_gap = cand_veh.s0_m + cand_veh.speed_mps * 0.75
                     if gap >= min_entry_gap:
                         cand_veh.speed_mps = min(cand_veh.v0_mps, last_veh.speed_mps)
+                        self._log_entry(lane_id, cand_veh)
                         self.lanes[lane_id].append(self.entry_queues[lane_id].pop(0))
+
+    def _log_entry(self, lane_id: int, veh: Vehicle) -> None:
+        """Unmet demand is never dropped: every arrival waits in its entry queue
+        until there is room. Log when it arrived and when it entered the road."""
+        self.entry_log.append({"vehicle_id": veh.vehicle_id, "lane_id": lane_id,
+                               "arrival_s": round(getattr(veh, "arrival_time_s", self.time_s), 3),
+                               "entered_s": round(self.time_s, 3)})
 
     def _find_neighbors(self, target_lane_id: int, pos_m: float) -> Tuple[Optional[Vehicle], Optional[Vehicle]]:
         leader, follower = None, None
@@ -331,6 +357,33 @@ class HighwaySimulator:
                 return False
         return True
 
+    def _update_v2v(self, veh: CAVVehicle, leader: Optional[Vehicle]) -> None:
+        """V2V for one CAV at its controller update: receive the message of the CAV
+        directly ahead (unless it is lost), decide whether the link is up, and move
+        the target time gap toward 0.6 s (connected) or 1.0 s (not connected).
+
+        A message reports the leader's acceleration V2V_LATENCY_S ago (one step at
+        least). If messages stop for longer than V2V_TIMEOUT_S, or the vehicle ahead
+        is not a CAV, the follower is not connected and drives as a normal CAV."""
+        veh.v2v_latency_s = self.v2v_latency_s
+        if veh.cacc and isinstance(leader, CAVVehicle):
+            self.v2v_messages_sent += 1
+            if self.v2v_rng.random() >= self.v2v_packet_loss:
+                k = max(1, int(round(self.v2v_latency_s / self.dt_s)))
+                hist = leader.acc_history
+                veh.v2v_lead_acc = hist[-k] if len(hist) >= k else (hist[0] if hist else 0.0)
+                veh.v2v_lead_id = leader.vehicle_id
+                veh.v2v_msg_time_s = self.time_s
+            else:
+                self.v2v_messages_lost += 1
+            veh.connected = (veh.v2v_lead_id == leader.vehicle_id
+                             and self.time_s - veh.v2v_msg_time_s <= vehicle_constants.V2V_TIMEOUT_S + 1e-9)
+        else:
+            veh.connected = False
+        target = vehicle_constants.CACC_TIME_GAP_S if veh.connected else vehicle_constants.CAV_TIME_GAP_S
+        max_change = vehicle_constants.CACC_GAP_CHANGE_RATE * vehicle_constants.CAV_UPDATE_INTERVAL_S
+        veh.time_gap_s += float(np.clip(target - veh.time_gap_s, -max_change, max_change))
+
     @staticmethod
     def _collision_imminent(veh: Vehicle, leader: Vehicle) -> bool:
         """True situation: gap below the jam gap, or time-to-collision too short."""
@@ -354,6 +407,8 @@ class HighwaySimulator:
 
                 leader = veh_list[i - 1] if i > 0 else None
                 max_gap = None
+                if isinstance(veh, CAVVehicle) and self.time_s >= veh.next_acc_update_s - 1e-9:
+                    self._update_v2v(veh, leader)
 
                 if lane_id == 2:
                     obstacles = [max(0.01, self.merge_zone_end_m - veh.position_m)]  # taper end
@@ -404,13 +459,24 @@ class HighwaySimulator:
                     # command in between. Comfort jerk limit in normal driving;
                     # safety braking (beyond the comfort deceleration) is never limited.
                     if self.time_s >= veh.next_acc_update_s - 1e-9:
+                        self.cav_updates += 1
+                        if veh.is_connected_to(leader):
+                            self.cacc_updates += 1
                         command = veh.acceleration_mps2
                         if command >= -vehicle_constants.CAV_COMFORT_DECEL_MPS2 - 1e-9:
                             dt_u = vehicle_constants.CAV_UPDATE_INTERVAL_S
+                            # coming out of safety braking (beyond the comfort
+                            # deceleration), the comfort ramp starts at the comfort limit
+                            prev_comfort = max(veh.acc_command_mps2, -vehicle_constants.CAV_COMFORT_DECEL_MPS2)
+                            upper = prev_comfort + vehicle_constants.CAV_COMFORT_JERK_MPS3 * dt_u
+                            if veh.is_connected_to(leader):
+                                # CACC: may ease off the brake as fast as the connected
+                                # leader did (as reported in its last message)
+                                upper = max(upper, veh.v2v_lead_acc)
                             command = float(np.clip(
                                 command,
                                 veh.acc_command_mps2 - vehicle_constants.CAV_BRAKE_JERK_MPS3 * dt_u,
-                                veh.acc_command_mps2 + vehicle_constants.CAV_COMFORT_JERK_MPS3 * dt_u))
+                                upper))
                         veh.acc_command_mps2 = command
                         veh.next_acc_update_s = self.time_s + vehicle_constants.CAV_UPDATE_INTERVAL_S
                     veh.acceleration_mps2 = veh.acc_command_mps2
@@ -435,6 +501,7 @@ class HighwaySimulator:
 
                 veh.visual_lane += (float(veh.lane_id) - veh.visual_lane) * min(1.0, self.dt_s * 6.0)
                 veh.history.append((veh.position_m, veh.speed_mps))
+                veh.acc_history.append(veh.acceleration_mps2)
 
                 for det in self.detectors:
                     if det.lane_id == lane_id:

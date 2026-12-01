@@ -16,6 +16,7 @@ class TrajectorySample(NamedTuple):
     acceleration_mps2: float
     gap_to_leader_m: float     # nan for the first vehicle in its lane
     veh_type: str
+    connected: int = 0         # 1 = CAV driving in CACC mode (V2V link to the CAV ahead)
 
 
 class Crossing(NamedTuple):
@@ -80,7 +81,8 @@ class TrafficRecorder:
                             v.speed_mps, 
                             v.acceleration_mps2, 
                             gap, 
-                            v.veh_type))
+                            v.veh_type,
+                            int(getattr(v, "connected", False))))
         self._last = current
 
     def _register_vehicle(self, v, lane: int, t: float) -> None:
